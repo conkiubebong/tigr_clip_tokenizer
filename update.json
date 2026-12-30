@@ -5,8 +5,15 @@
   "domain": "math-data",
   "use_when": "Turn prompts into the ids of a CLIP or Stable Diffusion text encoder without Python.",
   "keywords": ["clip", "tokenizer", "bpe", "stable-diffusion", "text-encoder"],
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_clip_tokenizer/releases/download/v0.1.0/tigr_clip_tokenizer-v0.1.0.zip",
+      "sha256": "733b604cdc8fb4d5f72e0c7542d06226dbc3cc6a361765fd836f48c1e376a7de",
+      "date": "2026-12-30",
+      "dependencies": {}
+    }
+  },
   "imports": ["clip_tokenizer"],
   "verified_targets": ["windows-x64"]
 }
