@@ -1,0 +1,97 @@
+# Against ids and decodes recorded from transformers' CLIPTokenizer (tests/data/golden.txt), then the
+# rest of the API. merges.txt comes with the model and is not in this repository:
+#   daomai run --path <repo> --mem-stats tests/test_clip_tokenizer.tg <tokenizer/merges.txt> <repo>/tests/data/golden.txt
+import fs
+import sys
+import time
+
+from clip_tokenizer import ClipTokenizer, BOS_ID, EOS_ID, VOCAB_SIZE
+
+
+def require(ok: bool, what: str) -> None:
+    if not ok:
+        print("FAIL:", what)
+        sys.exit(1)
+
+
+def _digit(c: str) -> int:
+    n: int = ord(c)
+    if n < 58:
+        return n - 48
+    return n - 87
+
+
+def _unhex(text: str) -> str:
+    # decode_utf8 stops at a zero byte, so the pieces around one are decoded on their own
+    pieces: list[str] = []
+    out: list[u8] = []
+    for i in range(len(text) // 2):
+        b: int = _digit(text[i * 2]) * 16 + _digit(text[i * 2 + 1])
+        if b == 0:
+            pieces.append(out.decode_utf8())
+            out = []
+        else:
+            out.append(u8(b))
+    pieces.append(out.decode_utf8())
+    return chr(0).join(pieces)
+
+
+def _join(values: list[int]) -> str:
+    parts: list[str] = []
+    for v in values:
+        parts.append(str(v))
+    return " ".join(parts)
+
+
+def main() -> None:
+    require(len(sys.argv) == 3, "arguments: <merges.txt> <golden.txt>")
+    tok: ClipTokenizer = ClipTokenizer(sys.argv[1])
+    lines: list[str] = fs.read_text(sys.argv[2]).strip().split("\n")
+    bad: int = 0
+    for i in range(len(lines)):
+        fields: list[str] = lines[i].strip().split(";")
+        text: str = _unhex(fields[0])
+        ids: list[int] = tok.tokenize(text)
+        ok: bool = _join(tok.encode(text)) == fields[1] and _join(ids) == fields[2]
+        ok = ok and tok.decode(ids, False) == _unhex(fields[3]).strip()
+        if not ok:
+            bad += 1
+            if bad <= 5:
+                print("case", i, [text])
+                print(" got ", _join(ids), [tok.decode(ids, False)])
+                print(" want", fields[2], [_unhex(fields[3])])
+    print("cases", len(lines), "mismatch", bad)
+    require(bad == 0, "golden cases")
+
+    require(tok.vocab_size() == VOCAB_SIZE, "vocabulary size")
+    require(tok.token_id("<|startoftext|>") == BOS_ID and tok.token(EOS_ID) == "<|endoftext|>", "special tokens")
+    require(tok.token_id("!") == 0 and tok.token(0) == "!", "first entry")
+    require(tok.decode(tok.encode("A photo of a cat.")) == "a photo of a cat .", "skip_special decode")
+    long: str = "cat " * 200
+    require(tok.count(long) == 200, "count")
+    chunks: list[list[int]] = tok.encode_chunks(long)
+    require(len(chunks) == 3 and len(chunks[2]) == 77 and chunks[2][51] == EOS_ID and chunks[2][50] != EOS_ID, "chunks")
+    require(len(tok.encode_chunks("")) == 1, "empty chunks")
+    batch: list[str] = ["a", "b"]
+    require(len(tok.encode_batch(batch)) == 154, "batch")
+    mask: list[int] = tok.attention_mask(tok.encode("a b"))
+    require(mask[3] == 1 and mask[4] == 0 and len(mask) == 77, "attention mask")
+    short: ClipTokenizer = ClipTokenizer(sys.argv[1], 8, 0)
+    ids: list[int] = short.encode("a")
+    require(len(ids) == 8 and ids[2] == EOS_ID and ids[3] == 0, "max_length and pad_id")
+    message: str = ""
+    try:
+        short.token(VOCAB_SIZE)
+    except ValueError as e:
+        message = str(e)
+    require(message != "", "range error")
+
+    started: float = time.monotonic()
+    total: int = 0
+    for r in range(2000):
+        total += len(tok.encode("studio portrait photo of a friendly young vietnamese woman, " + str(r)))
+    print("2000 encodes", int((time.monotonic() - started) * 1000.0), "ms", total)
+    print("ok")
+
+
+main()

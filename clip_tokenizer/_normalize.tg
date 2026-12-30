@@ -1,0 +1,111 @@
+# Unicode NFC, and membership tests over the generated range tables.
+from clip_tokenizer._unicode_tables import DECOMPOSITIONS, COMPOSITIONS, COMBINING
+
+
+def inside(ranges: list[int], cp: int) -> bool:
+    """Whether `cp` is in a sorted list of inclusive (first, last) pairs."""
+    low: int = 0
+    high: int = len(ranges) // 2 - 1
+    while low <= high:
+        mid: int = (low + high) // 2
+        if cp < ranges[mid * 2]:
+            high = mid - 1
+        elif cp > ranges[mid * 2 + 1]:
+            low = mid + 1
+        else:
+            return True
+    return False
+
+
+class Normalizer:
+    """Unicode NFC over code points."""
+
+    first: dict[int, int]
+    second: dict[int, int]
+    composed: dict[str, int]
+
+    def __init__(self) -> None:
+        self.first = {}
+        self.second = {}
+        self.composed = {}
+        i: int = 0
+        while i < len(DECOMPOSITIONS):
+            self.first[DECOMPOSITIONS[i]] = DECOMPOSITIONS[i + 1]
+            self.second[DECOMPOSITIONS[i]] = DECOMPOSITIONS[i + 2]
+            i += 3
+        i = 0
+        while i < len(COMPOSITIONS):
+            self.composed[str(COMPOSITIONS[i]) + " " + str(COMPOSITIONS[i + 1])] = COMPOSITIONS[i + 2]
+            i += 3
+
+    def _class(self, cp: int) -> int:
+        if cp < 768:
+            return 0
+        low: int = 0
+        high: int = len(COMBINING) // 3 - 1
+        while low <= high:
+            mid: int = (low + high) // 2
+            if cp < COMBINING[mid * 3]:
+                high = mid - 1
+            elif cp > COMBINING[mid * 3 + 1]:
+                low = mid + 1
+            else:
+                return COMBINING[mid * 3 + 2]
+        return 0
+
+    def _decompose(self, cp: int, out: list[int]) -> None:
+        if cp >= 44032 and cp <= 55203:  # Hangul syllables
+            s: int = cp - 44032
+            out.append(4352 + s // 588)
+            out.append(4449 + (s % 588) // 28)
+            if s % 28 != 0:
+                out.append(4519 + s % 28)
+        elif cp in self.first:
+            self._decompose(self.first[cp], out)
+            if self.second[cp] != 0:
+                self._decompose(self.second[cp], out)
+        else:
+            out.append(cp)
+
+    def _pair(self, a: int, b: int) -> int:
+        """The composite of `a` and `b`, or -1."""
+        if a >= 4352 and a <= 4370 and b >= 4449 and b <= 4469:
+            return 44032 + ((a - 4352) * 21 + (b - 4449)) * 28
+        if a >= 44032 and a <= 55203 and (a - 44032) % 28 == 0 and b > 4519 and b <= 4546:
+            return a + (b - 4519)
+        key: str = str(a) + " " + str(b)
+        if key in self.composed:
+            return self.composed[key]
+        return -1
+
+    def nfc(self, points: list[int]) -> list[int]:
+        parts: list[int] = []
+        for cp in points:
+            self._decompose(cp, parts)
+        # canonical order: stable sort of each run of combining marks
+        for i in range(1, len(parts)):
+            c: int = self._class(parts[i])
+            j: int = i
+            while c != 0 and j > 0 and self._class(parts[j - 1]) > c:
+                swap: int = parts[j - 1]
+                parts[j - 1] = parts[j]
+                parts[j] = swap
+                j -= 1
+        out: list[int] = []
+        starter: int = -1
+        last: int = 0
+        for cp in parts:
+            c: int = self._class(cp)
+            if starter >= 0:
+                joined: int = -1
+                # blocked when a mark of the same or a higher class (or a starter) is in between
+                if len(out) - 1 == starter or (last != 0 and last < c):
+                    joined = self._pair(out[starter], cp)
+                if joined >= 0:
+                    out[starter] = joined
+                    continue
+            if c == 0:
+                starter = len(out)
+            last = c
+            out.append(cp)
+        return out

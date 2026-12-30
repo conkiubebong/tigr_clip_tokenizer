@@ -1,0 +1,9 @@
+work/
+planning/
+__tgcache__/
+*.exe
+*.zip
+*.dll
+*.onnx
+merges.txt
+vocab.json

@@ -1,0 +1,349 @@
+# The CLIP text tokenizer (byte-level BPE), giving the ids of the `transformers` CLIPTokenizer as it
+# runs without `ftfy`: control characters dropped, CJK spaced out, NFC, lower case, then words,
+# single numbers and punctuation runs merged with the ranks of `merges.txt`.
+# The vocabulary follows from the merges, so `vocab.json` is not needed.
+import fs
+
+from clip_tokenizer._unicode_tables import LETTERS, NUMBERS, OTHERS, SPACES
+from clip_tokenizer._normalize import Normalizer, inside
+
+BOS: str = "<|startoftext|>"
+EOS: str = "<|endoftext|>"
+BOS_ID: int = 49406
+EOS_ID: int = 49407
+VOCAB_SIZE: int = 49408
+_MERGES: int = 48894
+_END: str = "</w>"
+_CACHE_LIMIT: int = 65536
+
+
+def _is_cjk(cp: int) -> bool:
+    if cp < 13312:
+        return False
+    return ((cp >= 19968 and cp <= 40959) or (cp >= 13312 and cp <= 19903) or (cp >= 131072 and cp <= 173791)
+            or (cp >= 173824 and cp <= 177983) or (cp >= 177984 and cp <= 178207) or (cp >= 178208 and cp <= 183983)
+            or (cp >= 63744 and cp <= 64255) or (cp >= 194560 and cp <= 195103))
+
+
+def _utf8(data: list[int]) -> str:
+    """Decodes bytes, with U+FFFD for each ill-formed sequence (as Python's errors="replace")."""
+    out: list[str] = []
+    n: int = len(data)
+    i: int = 0
+    while i < n:
+        b: int = data[i]
+        need: int = 0
+        cp: int = b
+        low: int = 128
+        high: int = 191
+        if b >= 194 and b <= 223:
+            need = 1
+            cp = b & 31
+        elif b >= 224 and b <= 239:
+            need = 2
+            cp = b & 15
+            if b == 224:
+                low = 160
+            elif b == 237:
+                high = 159
+        elif b >= 240 and b <= 244:
+            need = 3
+            cp = b & 7
+            if b == 240:
+                low = 144
+            elif b == 244:
+                high = 143
+        elif b >= 128:
+            cp = 65533
+        i += 1
+        while need > 0:
+            if i >= n or data[i] < low or data[i] > high:
+                cp = 65533
+                break
+            cp = (cp << 6) | (data[i] & 63)
+            low = 128
+            high = 191
+            need -= 1
+            i += 1
+        out.append(chr(cp))
+    return "".join(out)
+
+
+class ClipTokenizer:
+    max_length: int     # the length of `encode`, start and end included
+    pad_id: int         # EOS_ID for Stable Diffusion 1.x; 0 for Stable Diffusion 2.x
+    _ranks: dict[str, int]
+    _ids: dict[str, int]
+    _tokens: list[str]
+    _bytes: list[str]
+    _back: dict[str, int]
+    _cache: dict[str, str]
+    _normalizer: Normalizer
+
+    def __init__(self, merges_path: str, max_length: int = 77, pad_id: int = 49407) -> None:
+        """Reads the model's `tokenizer/merges.txt`. Raises ValueError when it is not CLIP's."""
+        if max_length < 3:
+            raise ValueError("max_length must be at least 3")
+        if pad_id < 0 or pad_id >= VOCAB_SIZE:
+            raise ValueError("pad_id is outside the vocabulary")
+        self.max_length = max_length
+        self.pad_id = pad_id
+        self._bytes = []
+        self._back = {}
+        order: list[str] = []
+        spare: int = 0
+        for b in range(256):
+            self._bytes.append("")
+        for b in range(33, 256):
+            if (b <= 126) or (b >= 161 and b <= 172) or b >= 174:
+                self._bytes[b] = chr(b)
+                order.append(chr(b))
+        for b in range(256):
+            if self._bytes[b] == "":
+                self._bytes[b] = chr(256 + spare)
+                order.append(chr(256 + spare))
+                spare += 1
+        for b in range(256):
+            self._back[self._bytes[b]] = b
+        self._tokens = []
+        for i in range(256):
+            self._tokens.append(order[i] + "")
+        for i in range(256):
+            self._tokens.append(order[i] + _END)
+        lines: list[str] = fs.read_text(merges_path).strip().split("\n")
+        if len(lines) < _MERGES + 1:
+            raise ValueError("not a CLIP merges file: " + merges_path)
+        self._ranks = {}
+        for i in range(_MERGES):
+            pair: str = lines[i + 1].strip()
+            cut: int = pair.find(" ")
+            if cut <= 0:
+                raise ValueError("bad merge line in " + merges_path)
+            self._ranks[pair] = i
+            self._tokens.append(pair[0:cut] + pair[cut + 1:len(pair)])
+        self._tokens.append(BOS)
+        self._tokens.append(EOS)
+        self._ids = {}
+        for i in range(len(self._tokens)):
+            self._ids[self._tokens[i]] = i
+        self._cache = {}
+        self._normalizer = Normalizer()
+
+    def vocab_size(self) -> int:
+        return len(self._tokens)
+
+    def token_id(self, token: str) -> int:
+        """The id of a vocabulary entry; EOS_ID for an unknown one."""
+        if token in self._ids:
+            return self._ids[token]
+        return EOS_ID
+
+    def token(self, token_id: int) -> str:
+        """The vocabulary entry of an id, in the byte alphabet ("</w>" ends a word).
+        Raises ValueError outside the vocabulary."""
+        if token_id < 0 or token_id >= len(self._tokens):
+            raise ValueError("token id out of range: " + str(token_id))
+        return self._tokens[token_id] + ""
+
+    def _merge(self, word: list[str]) -> list[str]:
+        while len(word) > 1:
+            best: int = -1
+            at: int = -1
+            for i in range(len(word) - 1):
+                key: str = word[i] + " " + word[i + 1]
+                if key in self._ranks:
+                    rank: int = self._ranks[key]
+                    if at < 0 or rank < best:
+                        best = rank
+                        at = i
+            if at < 0:
+                break
+            first: str = word[at] + ""
+            second: str = word[at + 1] + ""
+            merged: list[str] = []
+            i: int = 0
+            while i < len(word):
+                if i < len(word) - 1 and word[i] == first and word[i + 1] == second:
+                    merged.append(first + second)
+                    i += 2
+                else:
+                    merged.append(word[i] + "")
+                    i += 1
+            word = merged
+        return word
+
+    def _word(self, text: str, out: list[str]) -> None:
+        if text == BOS or text == EOS:
+            out.append(text + "")
+            return
+        if text in self._cache:
+            for part in self._cache[text].split(" "):
+                out.append(part + "")
+            return
+        symbols: list[str] = []
+        raw: list[u8] = text.encode_utf8z()
+        raw.pop()
+        for b in raw:
+            symbols.append(self._bytes[int(b)] + "")
+        symbols[len(symbols) - 1] = symbols[len(symbols) - 1] + _END
+        merged: list[str] = self._merge(symbols)
+        if len(self._cache) < _CACHE_LIMIT:
+            self._cache[text + ""] = " ".join(merged)
+        for part in merged:
+            out.append(part + "")
+
+    def normalize(self, text: str) -> list[str]:
+        """The lower-case NFC words between white space that the tokenizer works on."""
+        points: list[int] = []
+        for ch in text:
+            cp: int = ord(ch)
+            if cp == 9 or cp == 10 or cp == 13 or inside(SPACES, cp):
+                points.append(32)
+            elif cp == 65533 or inside(OTHERS, cp):
+                continue
+            elif _is_cjk(cp):
+                points.append(32)
+                points.append(cp)
+                points.append(32)
+            else:
+                points.append(cp)
+        words: list[str] = []
+        current: list[str] = []
+        for cp in self._normalizer.nfc(points):
+            if cp == 32 or cp == 8232 or cp == 8233:
+                if len(current) > 0:
+                    words.append("".join(current).lower())
+                current = []
+            else:
+                current.append(chr(cp))
+        if len(current) > 0:
+            words.append("".join(current).lower())
+        return words
+
+    def _segment(self, text: str, out: list[str]) -> None:
+        """Splits one word as CLIP's pattern does and appends its tokens."""
+        n: int = len(text)
+        i: int = 0
+        while i < n:
+            end: int = 0
+            if text[i] == "<" and text[i:i + len(BOS)] == BOS:
+                end = i + len(BOS)
+            elif text[i] == "<" and text[i:i + len(EOS)] == EOS:
+                end = i + len(EOS)
+            elif text[i] == "'" and i + 1 < n and text[i + 1] in "stmd":
+                end = i + 2
+            elif text[i] == "'" and i + 2 < n and text[i + 1:i + 3] in ["re", "ve", "ll"]:
+                end = i + 3
+            elif inside(LETTERS, ord(text[i])):
+                end = i + 1
+                while end < n and inside(LETTERS, ord(text[end])):
+                    end += 1
+            elif inside(NUMBERS, ord(text[i])):
+                end = i + 1
+            else:
+                end = i + 1
+                while end < n and not inside(LETTERS, ord(text[end])) and not inside(NUMBERS, ord(text[end])):
+                    end += 1
+            self._word(text[i:end], out)
+            i = end
+
+    def tokens(self, text: str) -> list[str]:
+        """The vocabulary entries of `text`, without start, end or padding."""
+        out: list[str] = []
+        rest: str = text + ""
+        while True:
+            # the two special tokens are cut out of the raw text first, as in transformers
+            a: int = rest.find(BOS)
+            b: int = rest.find(EOS)
+            at: int = a
+            special: str = BOS
+            if a < 0 or (b >= 0 and b < a):
+                at = b
+                special = EOS
+            piece: str = rest
+            if at >= 0:
+                piece = rest[0:at]
+            for word in self.normalize(piece):
+                self._segment(word, out)
+            if at < 0:
+                return out
+            out.append(special + "")
+            rest = rest[at + len(special):len(rest)]
+
+    def tokenize(self, text: str) -> list[int]:
+        """The ids of `text`, without start, end or padding."""
+        ids: list[int] = []
+        for t in self.tokens(text):
+            ids.append(self.token_id(t))
+        return ids
+
+    def count(self, text: str) -> int:
+        """How many ids `text` takes; `encode` keeps at most max_length - 2 of them."""
+        return len(self.tokens(text))
+
+    def _window(self, ids: list[int], start: int) -> list[int]:
+        out: list[int] = [BOS_ID]
+        for i in range(start, min(len(ids), start + self.max_length - 2)):
+            out.append(ids[i])
+        out.append(EOS_ID)
+        while len(out) < self.max_length:
+            out.append(self.pad_id)
+        return out
+
+    def encode(self, text: str) -> list[int]:
+        """`max_length` ids: start, the text (truncated), end, padding. What a text encoder takes."""
+        return self._window(self.tokenize(text), 0)
+
+    def encode_chunks(self, text: str) -> list[list[int]]:
+        """For prompts longer than one window: the whole text as consecutive windows, each like the
+        result of `encode`. At least one window."""
+        ids: list[int] = self.tokenize(text)
+        out: list[list[int]] = []
+        start: int = 0
+        while True:
+            out.append(self._window(ids, start))
+            start += self.max_length - 2
+            if start >= len(ids):
+                return out
+
+    def encode_batch(self, texts: list[str]) -> list[int]:
+        """`encode` of each text, one after another (a [len(texts), max_length] tensor)."""
+        out: list[int] = []
+        for text in texts:
+            for i in self.encode(text):
+                out.append(i)
+        return out
+
+    def attention_mask(self, ids: list[int]) -> list[int]:
+        """1 up to and including the first end token of an encoded window, 0 for the padding."""
+        out: list[int] = []
+        live: int = 1
+        for i in ids:
+            out.append(live)
+            if i == EOS_ID:
+                live = 0
+        return out
+
+    def decode(self, ids: list[int], skip_special: bool = True) -> str:
+        """The text of `ids` (lower case, words separated by one space), as
+        `decode(..., clean_up_tokenization_spaces=False)` of transformers. Raises ValueError."""
+        parts: list[str] = []
+        pending: list[int] = []
+        for i in ids:
+            t: str = self.token(i)
+            if i == BOS_ID or i == EOS_ID:
+                if not skip_special:
+                    parts.append(_utf8(pending).replace(_END, " "))
+                    pending = []
+                    parts.append(t)
+                continue
+            word_end: bool = t.endswith(_END) and len(t) > len(_END)
+            if word_end:
+                t = t[0:len(t) - len(_END)]
+            for ch in t:
+                pending.append(self._back[ch])
+            if word_end:
+                for ch in _END:
+                    pending.append(ord(ch))
+        parts.append(_utf8(pending).replace(_END, " "))
+        return "".join(parts).strip()

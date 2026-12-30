@@ -1,0 +1,12 @@
+{
+  "name": "tigr_clip_tokenizer",
+  "description": "CLIP byte-level BPE tokenizer in pure Tigr, matching transformers CLIPTokenizer.",
+  "summary": "Token ids for CLIP text encoders (Stable Diffusion): encode, batch, long-prompt chunks, attention mask, decode.",
+  "domain": "math-data",
+  "use_when": "Turn prompts into the ids of a CLIP or Stable Diffusion text encoder without Python.",
+  "keywords": ["clip", "tokenizer", "bpe", "stable-diffusion", "text-encoder"],
+  "latest": "",
+  "versions": {},
+  "imports": ["clip_tokenizer"],
+  "verified_targets": ["windows-x64"]
+}
